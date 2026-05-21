@@ -4,8 +4,9 @@ import os
 import signal
 import subprocess
 import logging
+import threading
 from enum import Enum
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -18,10 +19,28 @@ class RuntimeState(Enum):
     CRASHED = "crashed"
 
 
+def _drain_pipe(stream) -> None:
+    # Drain a child's stdout/stderr until EOF so the child does not block
+    # on write once the OS pipe buffer (~64 KiB) is full.
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
 class AgentRuntime:
     def __init__(self):
         self._processes: Dict[str, subprocess.Popen] = {}
         self._states: Dict[str, RuntimeState] = {}
+        self._drain_threads: Dict[str, List[threading.Thread]] = {}
 
     def start(self, agent_id: str, command: list, env: Optional[Dict] = None) -> bool:
         if agent_id in self._processes and self._processes[agent_id].poll() is None:
@@ -42,6 +61,19 @@ class AgentRuntime:
                 stderr=subprocess.PIPE,
             )
             self._processes[agent_id] = proc
+            threads = [
+                threading.Thread(
+                    target=_drain_pipe, args=(proc.stdout,),
+                    name=f"ao-drain-stdout-{agent_id}", daemon=True,
+                ),
+                threading.Thread(
+                    target=_drain_pipe, args=(proc.stderr,),
+                    name=f"ao-drain-stderr-{agent_id}", daemon=True,
+                ),
+            ]
+            for t in threads:
+                t.start()
+            self._drain_threads[agent_id] = threads
             self._states[agent_id] = RuntimeState.RUNNING
             logger.info(f"Agent {agent_id} started (PID: {proc.pid})")
             return True
@@ -62,6 +94,9 @@ class AgentRuntime:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+
+        for t in self._drain_threads.pop(agent_id, []):
+            t.join(timeout=5)
 
         self._states[agent_id] = RuntimeState.STOPPED
         logger.info(f"Agent {agent_id} stopped")
